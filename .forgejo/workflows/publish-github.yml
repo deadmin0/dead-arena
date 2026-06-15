@@ -1,0 +1,115 @@
+name: Publish snapshot to GitHub
+
+# One-way publish to the public GitHub mirror (deadmin0/dead-arena).
+#
+# This does NOT mirror the Forgejo commit history. Each push to main appends a
+# SINGLE squashed commit (the current tree) on top of GitHub's existing main —
+# the public repo keeps a clean, linear "one commit per publish" history and
+# never exposes the upstream Forgejo commits, authors, or messages.
+#
+# Do NOT also configure a native Forgejo push mirror — it would force-push the
+# full history and overwrite this curated history.
+#
+# Required repo secrets:
+#   DEAD_GITHUB_MIRROR_TOKEN  GitHub PAT with Contents: write on deadmin0/dead-arena
+#   DEAD_GITHUB_USER_NAME     committer name for the snapshot commits
+#   DEAD_GITHUB_USER_MAIL     committer email for the snapshot commits
+
+on:
+  push:
+    branches: [main]
+
+# Serialise publishes so two quick pushes can't race on GitHub's main ref.
+concurrency:
+  group: publish-github
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      # Shallow checkout — we only need the current tree, never the history.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # Gate: scan the snapshot that would be published. On any hit the job
+      # fails with the findings and the publish step below never runs — nothing
+      # is pushed to the public repo.
+      - name: Secret scan (gate)
+        shell: bash
+        run: |
+          set -uo pipefail
+          echo "Scanning snapshot tree for secrets…"
+
+          # Obvious placeholders / docs examples that must NOT trip the gate.
+          ALLOW='replace_with|your_key|your-key|placeholder|REPLACE|example|xxxx|x-access-token|<[^>]+>'
+
+          declare -A RULES=(
+            [private_key]='-----BEGIN [A-Z ]*PRIVATE KEY-----'
+            [aws_access_key]='AKIA[0-9A-Z]{16}'
+            [github_token]='gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}'
+            [openai_anthropic_key]='sk-(ant-)?[A-Za-z0-9_-]{20,}'
+            [agent_api_key]='sk_agent_[A-Za-z0-9]{16,}'
+            [slack_token]='xox[baprs]-[A-Za-z0-9-]{10,}'
+            [generic_secret]='(api[_-]?key|secret|password|passwd|token)["'"'"' ]*[:=]["'"'"' ]*[A-Za-z0-9/+_=-]{16,}'
+          )
+
+          FOUND=0
+          REPORT=""
+          for name in "${!RULES[@]}"; do
+            while IFS= read -r hit; do
+              [ -z "$hit" ] && continue
+              loc="${hit%%:*}"; rest="${hit#*:}"; lineno="${rest%%:*}"
+              REPORT="${REPORT}"$'\n'"  [${name}] ${loc}:${lineno}"
+              FOUND=1
+            done < <(grep -rInE --exclude-dir=.git "${RULES[$name]}" . 2>/dev/null | grep -vEi "$ALLOW" || true)
+          done
+
+          if [ "$FOUND" -ne 0 ]; then
+            echo "::error::Secret scan FAILED — refusing to publish to GitHub. Findings (file:line, value redacted):"
+            echo "${REPORT}"
+            echo ""
+            echo "Remove the secret (and scrub it from history if it was committed), then push again."
+            exit 1
+          fi
+          echo "Secret scan clean — proceeding to publish."
+
+      - name: Append squashed snapshot to GitHub main
+        env:
+          GH_TOKEN:  ${{ secrets.DEAD_GITHUB_MIRROR_TOKEN }}
+          GH_NAME:   ${{ secrets.DEAD_GITHUB_USER_NAME }}
+          GH_MAIL:   ${{ secrets.DEAD_GITHUB_USER_MAIL }}
+          GH_REPO:   github.com/deadmin0/dead-arena.git
+        run: |
+          set -euo pipefail
+
+          if [ -z "${GH_TOKEN}" ] || [ -z "${GH_NAME}" ] || [ -z "${GH_MAIL}" ]; then
+            echo "::error::DEAD_GITHUB_MIRROR_TOKEN / DEAD_GITHUB_USER_NAME / DEAD_GITHUB_USER_MAIL must be set"
+            exit 1
+          fi
+
+          git config user.name  "${GH_NAME}"
+          git config user.email "${GH_MAIL}"
+
+          REMOTE="https://x-access-token:${GH_TOKEN}@${GH_REPO}"
+          git remote add github "${REMOTE}"
+
+          # Parent = the existing public history on GitHub. On the very first
+          # publish GitHub main does not exist yet → produce a root commit.
+          if git fetch --quiet github main 2>/dev/null; then
+            PARENT="-p $(git rev-parse github/main)"
+            echo "Building on existing GitHub main"
+          else
+            PARENT=""
+            echo "First publish — creating the initial public commit"
+          fi
+
+          TREE=$(git rev-parse HEAD^{tree})
+          SHORT=$(git rev-parse --short HEAD)
+          # shellcheck disable=SC2086
+          NEW=$(git commit-tree "${TREE}" ${PARENT} \
+                  -m "Dead Arena — public snapshot $(date -u +%F) (${SHORT})")
+
+          git push github "${NEW}:refs/heads/main"
+          echo "Pushed snapshot ${NEW} to deadmin0/dead-arena main"
