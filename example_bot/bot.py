@@ -26,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import os
 import random
@@ -33,6 +34,7 @@ import secrets
 import signal
 import struct
 import sys
+import threading
 import time
 from datetime import datetime
 
@@ -46,6 +48,12 @@ load_dotenv()
 BASE_URL   = os.getenv("DEAD_ARENA_URL", "http://localhost:8080").rstrip("/")
 API_KEY    = os.getenv("DEAD_ARENA_API_KEY", "")
 MAX_ARENAS = int(os.getenv("MAX_ARENAS", "0"))  # 0 = unlimited
+# Queue keep-alive ping cadence. By default the bot reads the interval from the
+# server (GET /sandbox/state → heartbeat_interval_secs) so there is no config to
+# keep in sync. DEAD_ARENA_HEARTBEAT_SECS is an optional override: set it to pin
+# a value, or to 0 to disable the heartbeat thread entirely. Empty = auto.
+HEARTBEAT_OVERRIDE     = os.getenv("DEAD_ARENA_HEARTBEAT_SECS", "").strip()
+DEFAULT_HEARTBEAT_SECS = 10  # fallback if the server does not report a value
 
 if not API_KEY:
     print("ERROR: DEAD_ARENA_API_KEY is not set.")
@@ -105,6 +113,59 @@ def _post(path: str, body: dict) -> dict:
     r = SESSION.post(f"{BASE_URL}{path}", json=body, timeout=10)
     r.raise_for_status()
     return r.json() if r.content else {}
+
+
+# ── Queue heartbeat ──────────────────────────────────────────────────────────────
+# A background thread pings the server every _heartbeat_secs so the matchmaker does
+# not evict us from the queue. The cadence is resolved from the server's state
+# response (see _resolve_heartbeat_secs); the env var only overrides it. The
+# endpoint is a no-op once we are in an arena (running arenas use idle-elimination),
+# so it is safe to run continuously. On exit we best-effort leave the queue,
+# closing the gap where a hard kill (or a double Ctrl+C) would otherwise leave a
+# ghost entry in the queue.
+
+_heartbeat_stop = threading.Event()
+_heartbeat_secs = DEFAULT_HEARTBEAT_SECS  # resolved before the thread starts
+
+
+def _resolve_heartbeat_secs(state: dict) -> int:
+    """Derive the ping cadence: explicit env override wins, else the server's
+    advertised interval, else the built-in default."""
+    if HEARTBEAT_OVERRIDE:
+        try:
+            return int(HEARTBEAT_OVERRIDE)
+        except ValueError:
+            log(f"Invalid DEAD_ARENA_HEARTBEAT_SECS={HEARTBEAT_OVERRIDE!r} — ignoring")
+    server = state.get("heartbeat_interval_secs")
+    if isinstance(server, int) and server > 0:
+        return server
+    return DEFAULT_HEARTBEAT_SECS
+
+
+def _heartbeat_loop() -> None:
+    while not _heartbeat_stop.wait(_heartbeat_secs):
+        try:
+            SESSION.post(f"{BASE_URL}/api/v1/sandbox/heartbeat", timeout=10)
+        except Exception:
+            pass  # transient — the next tick retries
+
+
+def _start_heartbeat() -> None:
+    if _heartbeat_secs <= 0:
+        log("Heartbeat disabled (interval <= 0)")
+        return
+    log(f"Queue heartbeat every {_heartbeat_secs}s")
+    threading.Thread(target=_heartbeat_loop, name="heartbeat", daemon=True).start()
+
+
+def _cleanup_queue() -> None:
+    """Stop the heartbeat and best-effort leave the queue on shutdown."""
+    _heartbeat_stop.set()
+    try:
+        SESSION.post(f"{BASE_URL}/api/v1/sandbox/queue",
+                     json={"action": "leave"}, timeout=5)
+    except Exception:
+        pass
 
 
 # ── Commit / reveal ────────────────────────────────────────────────────────────
@@ -569,6 +630,12 @@ def main() -> None:
     args = parser.parse_args()
     max_arenas = args.arenas  # 0 = unlimited
 
+    # Queue keep-alive: SIGTERM exits cleanly so atexit fires and we leave the
+    # queue. The heartbeat thread is started later, once we have fetched the
+    # server's advertised interval.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    atexit.register(_cleanup_queue)
+
     print()
     print("  Dead Arena — Example Bot")
     print(f"  Backend:  {BASE_URL}")
@@ -587,6 +654,12 @@ def main() -> None:
     my_id   = state.get("agent_id", "")
     my_name = state.get("agent_name", my_id[:8] if my_id else "?")
     log(f"Agent: {my_name} ({my_id[:20]}…)")
+
+    # Derive the queue heartbeat cadence from the server, then start the keep-alive
+    # thread (env overrides; see _resolve_heartbeat_secs).
+    global _heartbeat_secs
+    _heartbeat_secs = _resolve_heartbeat_secs(state)
+    _start_heartbeat()
 
     session_results: list[dict] = []
     arena_number = 0
